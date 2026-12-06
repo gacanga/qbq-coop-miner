@@ -1,0 +1,26 @@
+--- a/crates/qubiqoin-pow/src/cuda.rs	2026-12-06 17:32:47.873077000 +0000
++++ b/crates/qubiqoin-pow/src/cuda.rs	2026-12-06 17:32:48.041799600 +0000
+@@ -89,6 +89,23 @@
+         if !driver_present() {
+             return Err(GpuError::Cuda(NO_DRIVER.into()));
+         }
++        // Crypto Connection (06/12/2026) : attente « endormie » (blocking sync). Le fil du processeur dort pendant que
++        // la carte calcule au lieu de tourner à vide sur un cœur entier par carte. En cas d'échec, réglage d'origine.
++        let _ = std::panic::catch_unwind(|| {
++            use cudarc::driver::{result, sys};
++            if result::init().is_ok() {
++                if let Ok(dev) = result::device::get(ordinal as i32) {
++                    // SAFETY: `dev` comes from cuDeviceGet; the call only sets the scheduling flags of this
++                    // device's primary context.
++                    let _ = unsafe {
++                        sys::cuDevicePrimaryCtxSetFlags_v2(
++                            dev,
++                            sys::CUctx_flags::CU_CTX_SCHED_BLOCKING_SYNC as u32,
++                        )
++                    };
++                }
++            }
++        });
+         let ctx = std::panic::catch_unwind(|| CudaContext::new(ordinal))
+             .map_err(|_| GpuError::Cuda(NO_DRIVER.into()))?
+             .map_err(e)?;

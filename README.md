@@ -4,14 +4,21 @@ By **Crypto Connection** (crypto-connection.net).
 
 ## Download (Windows)
 
-[QBQ-coop-miner-1.0.0-cc1.zip](QBQ-coop-miner-1.0.0-cc1.zip) — SHA-256 `4325e3158355c58daf48348b18028866a236ce645d4369b5a08878bb3d70780f`
+**Latest — cc2 (06/12/2026):** [QBQ-coop-miner-1.0.0-cc2.zip](QBQ-coop-miner-1.0.0-cc2.zip) — SHA-256 `29819158933e03e660384022f6f59bb7eb2c1a558090bfccdf7d2880bc0b3378`
 
-Inside: `qubiqoin-miner.exe` (modified), `LANCER.bat` (start script), README (FR/EN), the kernel source and the original licenses.
+cc2 = rebuilt from the official v1.0.0 sources with the cooperative kernel **and blocking sync**: the CPU sleeps while the GPU
+computes instead of spinning a full core per card (miner CPU on our rig: 96% of a core with cc1 → **0.6%** with cc2, same hashrate).
+Change: [blocking-sync.patch](blocking-sync.patch) (crates/qubiqoin-pow/src/cuda.rs). Idea credited to OrcoMiner QBQ.
+
+Previous — cc1: [QBQ-coop-miner-1.0.0-cc1.zip](QBQ-coop-miner-1.0.0-cc1.zip) (official binary with the PTX replaced; spins one CPU core per card).
+
+Inside each zip: `qubiqoin-miner.exe`, `LANCER.bat` (start script), README (FR/EN), the kernel source and the original licenses.
 
 ## What it is
 
-The official `qubiqoin-miner.exe` **1.0.0** (github.com/qubiqoin/qubiqoin, SHA-256 `2eb7c57a06316d9701269b0ce3138029de54be0c86426fbac7f8b3040bf25baf`) with **one change**: the embedded CUDA PTX
-is replaced with a cooperative `kh_search` kernel ([kh_coop.cu](kh_coop.cu)).
+cc1 is the official `qubiqoin-miner.exe` **1.0.0** (github.com/qubiqoin/qubiqoin, SHA-256 `2eb7c57a06316d9701269b0ce3138029de54be0c86426fbac7f8b3040bf25baf`) with **one change**: the embedded CUDA PTX
+is replaced with a cooperative `kh_search` kernel ([kh_coop.cu](kh_coop.cu)). cc2 is the same kernel built from the official
+sources, plus the blocking-sync change.
 
 - Each KryptoHash does 64 dependent random reads of 128-byte pairs from the 2 GiB dataset. The official kernel has one thread read
   the whole 128 bytes. Here **8 threads cooperate on each hash**: each reads 16 bytes, so every access is one coalesced 128-byte read
@@ -26,6 +33,9 @@ is replaced with a cooperative `kh_search` kernel ([kh_coop.cu](kh_coop.cu)).
 - Real mining: 0 rejected. The miner also re-checks every GPU solution on the CPU before submitting it.
 
 ## Results (our rig)
+
+Miner CPU usage: cc1 96% of a core per card, cc2 0.6%.
+
 
 | Card | Official OpenCL | Official CUDA (PTX retargeted sm_61) | This kernel |
 |---|---|---|---|
