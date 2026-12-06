@@ -1,0 +1,246 @@
+--- a/crates/qubiqoin-pow/src/cuda.rs
++++ b/crates/qubiqoin-pow/src/cuda.rs
+@@ -16,6 +16,12 @@
+ const PTX: &str = include_str!("../kernels/kryptohash.ptx");
+ const MAX_RESULTS: u32 = 8;
+ const BLOCK: u32 = 256;
++/// Crypto Connection (06/12/2026) : variantes du noyau de recherche (fils par hash) et tailles de bloc essayées au
++/// démarrage ; la plus rapide sur la carte présente est gardée. QBQ_TUNE=off garde 8 fils / 256, QBQ_KERNEL=l4|l8|l16 et
++/// QBQ_BLOCK=128|256|512 imposent un choix (ou restreignent l'essai).
++const KERNELS: [&str; 3] = ["kh_search_l4", "kh_search", "kh_search_l16"];
++const KERNEL_LABELS: [&str; 3] = ["4 fils", "8 fils", "16 fils"];
++const BLOCKS: [u32; 3] = [128, 256, 512];
+ 
+ #[derive(Debug, thiserror::Error)]
+ pub enum GpuError {
+@@ -75,7 +81,10 @@
+     pub info: DeviceInfo,
+     stream: Arc<CudaStream>,
+     f_dataset: CudaFunction,
+-    f_search: CudaFunction,
++    kernels: Vec<CudaFunction>,
++    sel_kernel: usize,
++    sel_block: u32,
++    tuned: bool,
+     f_batch: CudaFunction,
+     dataset: Option<(u64, CudaSlice<u32>, u32)>,
+     results: CudaSlice<u32>,
+@@ -89,6 +98,23 @@
+         if !driver_present() {
+             return Err(GpuError::Cuda(NO_DRIVER.into()));
+         }
++        // Crypto Connection (06/12/2026) : attente « endormie » (blocking sync). Le fil du processeur dort pendant que
++        // la carte calcule au lieu de tourner à vide sur un cœur entier par carte. En cas d'échec, réglage d'origine.
++        let _ = std::panic::catch_unwind(|| {
++            use cudarc::driver::{result, sys};
++            if result::init().is_ok() {
++                if let Ok(dev) = result::device::get(ordinal as i32) {
++                    // SAFETY: `dev` comes from cuDeviceGet; the call only sets the scheduling flags of this
++                    // device's primary context.
++                    let _ = unsafe {
++                        sys::cuDevicePrimaryCtxSetFlags_v2(
++                            dev,
++                            sys::CUctx_flags::CU_CTX_SCHED_BLOCKING_SYNC as u32,
++                        )
++                    };
++                }
++            }
++        });
+         let ctx = std::panic::catch_unwind(|| CudaContext::new(ordinal))
+             .map_err(|_| GpuError::Cuda(NO_DRIVER.into()))?
+             .map_err(e)?;
+@@ -107,6 +133,10 @@
+                 GpuError::Cuda(m)
+             }
+         })?;
++        let mut kernels = Vec::with_capacity(KERNELS.len());
++        for name in KERNELS {
++            kernels.push(module.load_function(name).map_err(e)?);
++        }
+         let stream = ctx.default_stream();
+         let results = stream
+             .alloc_zeros::<u32>(1 + 2 * MAX_RESULTS as usize)
+@@ -116,7 +146,10 @@
+         Ok(Self {
+             info,
+             f_dataset: module.load_function("kh_dataset").map_err(e)?,
+-            f_search: module.load_function("kh_search").map_err(e)?,
++            kernels,
++            sel_kernel: 1,
++            sel_block: BLOCK,
++            tuned: false,
+             f_batch: module.load_function("kh_hash_batch").map_err(e)?,
+             stream,
+             dataset: None,
+@@ -171,46 +204,126 @@
+         self.stream.synchronize().map_err(e)?;
+         self.cache_items = n;
+         self.dataset = Some((cache.epoch, ds, items / 2));
++        if !self.tuned {
++            if let Err(x) = self.autotune() {
++                eprintln!(
++                    "[CUDA {}] réglage automatique impossible ({x}) : 8 fils par hash, blocs de {BLOCK}",
++                    self.info.ordinal
++                );
++                self.sel_kernel = 1;
++                self.sel_block = BLOCK;
++            }
++        }
+         Ok(())
+     }
+ 
+-    /// Searches `count` nonces starting at `job.start_nonce`.
+-    pub fn search(&mut self, job: &Job, count: u32) -> Result<Vec<u64>, GpuError> {
++    /// Crypto Connection (06/12/2026) : essaie chaque variante du noyau et chaque taille de bloc sur le vrai jeu de
++    /// données (en-tête et cible à zéro, donc sans solution), et garde la plus rapide. Environ 2 s, une fois par carte.
++    fn autotune(&mut self) -> Result<(), GpuError> {
++        self.tuned = true;
++        let id = self.info.ordinal;
++        let force_k = std::env::var("QBQ_KERNEL")
++            .ok()
++            .and_then(|v| match v.trim().to_ascii_lowercase().as_str() {
++                "l4" | "4" => Some(0usize),
++                "l8" | "8" => Some(1usize),
++                "l16" | "16" => Some(2usize),
++                _ => None,
++            });
++        let force_b = std::env::var("QBQ_BLOCK")
++            .ok()
++            .and_then(|v| v.trim().parse::<u32>().ok())
++            .filter(|b| BLOCKS.contains(b));
++        let off = std::env::var("QBQ_TUNE")
++            .map(|v| v.trim().eq_ignore_ascii_case("off"))
++            .unwrap_or(false);
++        if off || (force_k.is_some() && force_b.is_some()) {
++            if let Some(k) = force_k {
++                self.sel_kernel = k;
++            }
++            if let Some(b) = force_b {
++                self.sel_block = b;
++            }
++            eprintln!(
++                "[CUDA {id}] noyau fixé : {} par hash, blocs de {}",
++                KERNEL_LABELS[self.sel_kernel], self.sel_block
++            );
++            return Ok(());
++        }
++        self.stream.memset_zeros(&mut self.header).map_err(e)?;
++        self.stream.memset_zeros(&mut self.target).map_err(e)?;
++        let count: u32 = 1 << 20;
++        let runs: u32 = 4;
++        let mut best = (self.sel_kernel, self.sel_block, 0.0f64);
++        for k in 0..KERNELS.len() {
++            if force_k.is_some_and(|fk| fk != k) {
++                continue;
++            }
++            for &b in BLOCKS.iter() {
++                if force_b.is_some_and(|fb| fb != b) {
++                    continue;
++                }
++                self.run_search(k, b, 0, count)?;
++                let t = std::time::Instant::now();
++                for i in 0..runs {
++                    self.run_search(k, b, (1 + i as u64) * count as u64, count)?;
++                }
++                let dt = t.elapsed().as_secs_f64().max(1e-9);
++                let rate = (runs as f64 * count as f64) / dt / 1e6;
++                eprintln!(
++                    "[CUDA {id}] réglage : {} par hash, blocs de {b} : {rate:.2} MH/s",
++                    KERNEL_LABELS[k]
++                );
++                if rate > best.2 {
++                    best = (k, b, rate);
++                }
++            }
++        }
++        self.sel_kernel = best.0;
++        self.sel_block = best.1;
++        eprintln!(
++            "[CUDA {id}] réglage retenu : {} par hash, blocs de {} ({:.2} MH/s)",
++            KERNEL_LABELS[best.0], best.1, best.2
++        );
++        Ok(())
++    }
++
++    /// Lance la variante `k` du noyau de recherche, blocs de `block` fils, sur `count` nonces (en-tête et cible déjà
++    /// copiés sur la carte) et renvoie les nonces trouvés.
++    fn run_search(
++        &mut self,
++        k: usize,
++        block: u32,
++        start_nonce: u64,
++        count: u32,
++    ) -> Result<Vec<u64>, GpuError> {
+         let (_, ds, pairs) = self
+             .dataset
+             .as_ref()
+             .ok_or(GpuError::Cuda("dataset not prepared".into()))?;
+         let pairs = *pairs;
+-        let tgt: Vec<u32> = job
+-            .target
+-            .iter()
+-            .flat_map(|l| [*l as u32, (*l >> 32) as u32])
+-            .collect();
+-        self.stream
+-            .memcpy_htod(&job.header, &mut self.header)
+-            .map_err(e)?;
+-        self.stream.memcpy_htod(&tgt, &mut self.target).map_err(e)?;
+         self.stream.memset_zeros(&mut self.results).map_err(e)?;
+         let cfg = LaunchConfig {
+-            grid_dim: (count.div_ceil(BLOCK), 1, 1),
+-            block_dim: (BLOCK, 1, 1),
++            grid_dim: (count.div_ceil(block), 1, 1),
++            block_dim: (block, 1, 1),
+             shared_mem_bytes: 0,
+         };
+         let max = MAX_RESULTS;
+-        let mut b = self.stream.launch_builder(&self.f_search);
++        let f = &self.kernels[k];
++        let mut b = self.stream.launch_builder(f);
+         b.arg(ds)
+             .arg(&pairs)
+             .arg(&self.header)
+             .arg(&self.target)
+-            .arg(&job.start_nonce)
++            .arg(&start_nonce)
+             .arg(&mut self.results)
+             .arg(&max);
+-        // SAFETY: the seven arguments match the signature of `kh_search`:
+-        // dataset pointer, u32, header pointer, target pointer, u64, results
+-        // pointer, u32. The kernel reads dataset pairs below `pairs` (the
+-        // prepared dataset holds `pairs * 32` words), 8 words of `header` and
+-        // of `target` (both allocated with 8), and writes `results[0]` and at
+-        // most `max` nonce slots (`results` holds `1 + 2 * MAX_RESULTS` words).
++        // SAFETY: the seven arguments match the signature of every `kh_search*` variant
++        // (kernels/kryptohash.cu): dataset pointer, u32, header pointer, target pointer,
++        // u64, results pointer, u32. The kernels read dataset pairs below `pairs`, 8 words
++        // of `header` and of `target`, and write `results[0]` and at most `max` nonce slots
++        // (`results` holds `1 + 2 * MAX_RESULTS` words). `block` is 128, 256 or 512, a
++        // multiple of the 16 threads a variant groups, and below the 512 of their launch bounds.
+         unsafe { b.launch(cfg) }.map_err(e)?;
+         let r = self.stream.clone_dtoh(&self.results).map_err(e)?;
+         let found = (r[0] as usize).min(MAX_RESULTS as usize);
+@@ -219,6 +332,23 @@
+             .collect())
+     }
+ 
++    /// Searches `count` nonces starting at `job.start_nonce`.
++    pub fn search(&mut self, job: &Job, count: u32) -> Result<Vec<u64>, GpuError> {
++        if self.dataset.is_none() {
++            return Err(GpuError::Cuda("dataset not prepared".into()));
++        }
++        let tgt: Vec<u32> = job
++            .target
++            .iter()
++            .flat_map(|l| [*l as u32, (*l >> 32) as u32])
++            .collect();
++        self.stream
++            .memcpy_htod(&job.header, &mut self.header)
++            .map_err(e)?;
++        self.stream.memcpy_htod(&tgt, &mut self.target).map_err(e)?;
++        self.run_search(self.sel_kernel, self.sel_block, job.start_nonce, count)
++    }
++
+     /// Search and re-verify every candidate on the CPU with the light algorithm.
+     pub fn search_verified(
+         &mut self,

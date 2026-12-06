@@ -1,55 +1,63 @@
-# QBQ coop miner — QUBIQOIN CUDA miner with a cooperative KryptoHash kernel
+# QBQ coop miner — self-tuning CUDA miner for QUBIQOIN (KryptoHash)
 
-By **Crypto Connection** (crypto-connection.net).
+By **Crypto Connection** (crypto-connection.net). Windows and Linux, NVIDIA (Pascal GTX 10xx / P104 up to RTX 50), 0% fee, solo on your own node.
 
-## Download (Windows)
+## Download — cc3 (06/12/2026)
 
-**Latest — cc2 (06/12/2026):** [QBQ-coop-miner-1.0.0-cc2.zip](QBQ-coop-miner-1.0.0-cc2.zip) — SHA-256 `29819158933e03e660384022f6f59bb7eb2c1a558090bfccdf7d2880bc0b3378`
+| System | File | SHA-256 |
+|---|---|---|
+| Windows x64 | [QBQ-coop-miner-1.0.0-cc3-windows.zip](QBQ-coop-miner-1.0.0-cc3-windows.zip) | `d3bb6b8a175998dae6d0343d22786e5d060fe19d6cabdab226891359b57a9397` |
+| Linux x86_64 (glibc 2.34+, Ubuntu 22.04+, recent HiveOS) | [QBQ-coop-miner-1.0.0-cc3-linux-x86_64.tar.gz](QBQ-coop-miner-1.0.0-cc3-linux-x86_64.tar.gz) | `c459b6a8b7b97ffa19ba3eda282fdd235ace5549ad51985980b59c2a2353aa33` |
 
-cc2 = rebuilt from the official v1.0.0 sources with the cooperative kernel **and blocking sync**: the CPU sleeps while the GPU
-computes instead of spinning a full core per card (miner CPU on our rig: 96% of a core with cc1 → **0.6%** with cc2, same hashrate).
-Change: [blocking-sync.patch](blocking-sync.patch) (crates/qubiqoin-pow/src/cuda.rs). Idea credited to OrcoMiner QBQ.
+Each package: the miner, a start script (`LANCER.bat` / `lancer.sh`), a README (FR/EN), the kernel source, the source patch and the original licenses.
+The Linux build is CUDA only (no OpenCL) and loads the NVIDIA driver at run time; it has not been tested on a Linux GPU rig by us yet — reports welcome.
 
-Previous — cc1: [QBQ-coop-miner-1.0.0-cc1.zip](QBQ-coop-miner-1.0.0-cc1.zip) (official binary with the PTX replaced; spins one CPU core per card).
-
-Inside each zip: `qubiqoin-miner.exe`, `LANCER.bat` (start script), README (FR/EN), the kernel source and the original licenses.
+Older versions: [cc2](QBQ-coop-miner-1.0.0-cc2.zip) (fixed 8-thread kernel + blocking sync), [cc1](QBQ-coop-miner-1.0.0-cc1.zip) (official binary with the PTX replaced).
 
 ## What it is
 
-cc1 is the official `qubiqoin-miner.exe` **1.0.0** (github.com/qubiqoin/qubiqoin, SHA-256 `2eb7c57a06316d9701269b0ce3138029de54be0c86426fbac7f8b3040bf25baf`) with **one change**: the embedded CUDA PTX
-is replaced with a cooperative `kh_search` kernel ([kh_coop.cu](kh_coop.cu)). cc2 is the same kernel built from the official
-sources, plus the blocking-sync change.
+Built from the official QUBIQOIN **v1.0.0** sources (github.com/qubiqoin/qubiqoin, tag v1.0.0) with three changes:
 
-- Each KryptoHash does 64 dependent random reads of 128-byte pairs from the 2 GiB dataset. The official kernel has one thread read
-  the whole 128 bytes. Here **8 threads cooperate on each hash**: each reads 16 bytes, so every access is one coalesced 128-byte read
-  (ethminer-style); the 8 threads take turns on the 8 hashes of their group (`__shfl_sync`).
-- `kh_dataset` and `kh_hash_batch` are unchanged. PTX `compute_61`: runs on Pascal (GTX 10xx, P104) and is JIT-compiled by the driver
-  on newer GPUs (we only tested Pascal).
-- Modified `qubiqoin-miner.exe` SHA-256: `ebd3697350ff805e2705016daaaa90fb467e226b12e37e4a7a90c49caf84f906`
+1. **Cooperative kernel** ([kh_coop2.cu](kh_coop2.cu)): each KryptoHash does 64 dependent random reads of 128-byte pairs from the 2 GiB
+   dataset. The official kernel has one thread read the whole pair; here **L threads cooperate on each hash** and read it in one
+   coalesced access (ethminer-style), taking turns on the L hashes of their group. Three variants are built: L = 4, 8, 16.
+2. **Self-tuning at start-up**: on each card the miner tries the 3 variants × 3 block sizes (128, 256, 512) for ~2 s on the real
+   dataset and keeps the fastest — it adapts to the card it runs on. The choice is printed (`réglage retenu : …`).
+   `QBQ_TUNE=off` keeps 8 threads / 256; `QBQ_KERNEL=l4|l8|l16` and `QBQ_BLOCK=128|256|512` force a choice.
+3. **Blocking sync**: the CPU sleeps while the GPU computes instead of spinning a full core per card.
+
+Source changes: [cuda-autotune-blocking-sync.patch](cuda-autotune-blocking-sync.patch) (crates/qubiqoin-pow/src/cuda.rs) and the kernel
+file above (compiled to PTX `compute_61`, JIT-compiled by the driver for the installed card). Nothing changes in what is sent to the
+node: every GPU solution is re-checked on the CPU by the official code before it is submitted.
 
 ## Checks
 
-- Same solutions as the official kernel on 262,144 nonces (16,410 / 16,410 and 65 / 65 at a lower target).
-- Real mining: 0 rejected. The miner also re-checks every GPU solution on the CPU before submitting it.
+- All 9 variant × block combinations give exactly the same solutions as the official kernel on 262,144 nonces.
+- Real mining on our rig: shares accepted, 0 rejected.
 
-## Results (our rig)
+## Results (our rig, P104-100, memory +700)
 
-Miner CPU usage: cc1 96% of a core per card, cc2 0.6%.
-
-
-| Card | Official OpenCL | Official CUDA (PTX retargeted sm_61) | This kernel |
-|---|---|---|---|
-| P104-100 (Pascal, mem +700) | ~3.7 MH/s | ~16 MH/s | **~38 MH/s** |
-
-On Pascal the official CUDA build refuses to start (`CUDA_ERROR_INVALID_PTX`, PTX targets sm_75); this build runs there.
+| Miner | MH/s per card | CPU per card |
+|---|---|---|
+| Official 1.0.0, OpenCL | ~3.7 | |
+| Official CUDA (PTX retargeted to sm_61) | ~16 | ~1 core |
+| cc1 / cc2 (8 threads) | ~38.3 | 1 core / 0.6% |
+| **cc3 (self-tuned)** | **~38.8** | **0.2%** |
 
 ## Use
 
-1. Run a synced `qubiqoind` on the same PC (API `http://127.0.0.1:40334` by default).
-2. Edit `LANCER.bat`: your `qbq1...` address and the CUDA device number (one instance per card).
-3. Start `LANCER.bat`. Options: `qubiqoin-miner.exe --help`.
+- **Windows**: edit `LANCER.bat` (your `qbq1…` address, card number), run it; one copy per card.
+- **Linux**: `./lancer.sh qbq1YOUR_ADDRESS 0` (card 0); one instance per card.
+
+A synced `qubiqoind` must run on the same machine (API `http://127.0.0.1:40334`). Options: `qubiqoin-miner --help`.
+
+## Credits
+
+- **ORCO farm — [OrcoMiner QBQ](https://gitlab.com/orco-miner/orcominer-qbq)**: the blocking-sync change comes from their miner, and they
+  published their own 8-threads-per-hash KryptoHash kernel the same day. Thanks to them — have a look at their miner too
+  (HiveOS packages, one miner per card).
+- QUBIQOIN contributors and Genoryn Krypton contributors for the original code.
 
 ## License
 
-Original MIT / Apache-2.0 licenses (Genoryn Krypton contributors, QUBIQOIN contributors) — see LICENSE-MIT, LICENSE-APACHE, NOTICE.
-Modified kernel provided as is, without warranty.
+Original MIT / Apache-2.0 licenses — see LICENSE-MIT, LICENSE-APACHE, NOTICE. Provided as is, without warranty.
